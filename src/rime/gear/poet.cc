@@ -73,16 +73,33 @@ struct Line {
 const Line Line::kEmpty{nullptr, nullptr, 0, 0.0, 0};
 
 inline static Grammar* create_grammar(Config* config) {
-  if (auto* grammar = Grammar::Require("grammar")) {
-    return grammar->Create(config);
+  if (auto* component = Grammar::Require("grammar")) {
+    auto* grammar = component->Create(config);
+    LOG(INFO) << "grammar component "
+              << (grammar ? "created; using grammar query scores"
+                          : "returned null; using no_grammar_penalty fallback");
+    return grammar;
   }
+  LOG(INFO) << "grammar component not found; using no_grammar_penalty fallback";
   return nullptr;
 }
 
 Poet::Poet(const Language* language, Config* config, Compare compare)
     : language_(language),
       grammar_(create_grammar(config)),
-      compare_(compare) {}
+      no_grammar_penalty_(Grammar::kDefaultNoGrammarPenalty),
+      compare_(compare) {
+  bool configured = false;
+  if (config) {
+    configured =
+        config->GetDouble("grammar/no_grammar_penalty", &no_grammar_penalty_);
+  }
+  LOG(INFO) << "grammar/no_grammar_penalty = " << no_grammar_penalty_
+            << (configured ? " (configured)" : " (default)")
+            << "; grammar query is " << (grammar_ ? "enabled" : "unavailable")
+            << (grammar_ ? ", fallback penalty is not used"
+                         : ", fallback penalty is active");
+}
 
 Poet::~Poet() = default;
 
@@ -214,9 +231,10 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
         // extend candidates with dict entries on a valid edge.
         const DictEntryList& entries = ev.second;
         for (const auto& entry : entries) {
-          double weight = candidate.weight +
-                          Grammar::Evaluate(context, entry->text, entry->weight,
-                                            is_rear, grammar_.get());
+          double weight =
+              candidate.weight +
+              Grammar::Evaluate(context, entry->text, entry->weight, is_rear,
+                                grammar_.get(), no_grammar_penalty_);
           Line new_line{&candidate, entry.get(), end_pos, weight, 0};
           Line& best = Strategy::BestLineToUpdate(target_state, new_line);
           if (best.empty() || compare_(best, new_line)) {
@@ -283,9 +301,10 @@ deque<an<Sentence>> Poet::MakeSentences(const WordGraph& graph,
         const string& context =
             source_line.empty() ? preceding_text : source_line.context();
         for (const auto& entry : entries) {
-          double weight = source_line.weight +
-                          Grammar::Evaluate(context, entry->text, entry->weight,
-                                            is_rear, grammar_.get());
+          double weight =
+              source_line.weight +
+              Grammar::Evaluate(context, entry->text, entry->weight, is_rear,
+                                grammar_.get(), no_grammar_penalty_);
           // A full beam keeps earlier ties. A line below this cutoff also
           // cannot improve any duplicate already in the beam.
           if (!target_state.empty() && target_state.size() == beam_width &&
