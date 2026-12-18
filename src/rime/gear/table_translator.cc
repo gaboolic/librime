@@ -230,7 +230,7 @@ TableTranslator::TableTranslator(const Ticket& ticket)
     config->GetInt(name_space_ + "/max_homographs", &max_homographs_);
     if (enable_sentence_ || sentence_over_completion_ ||
         contextual_suggestions_) {
-      poet_ = std::make_unique<Poet>(language(), config,
+      poet_ = std::make_unique<Poet>(language(), config, name_space_,
                                      Poet::LeftAssociateCompare);
     }
   }

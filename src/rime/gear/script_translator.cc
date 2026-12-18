@@ -197,7 +197,7 @@ ScriptTranslator::ScriptTranslator(const Ticket& ticket)
       enable_word_completion_ = enable_completion_;
     }
     config->GetInt(name_space_ + "/max_homophones", &max_homophones_);
-    poet_ = std::make_unique<Poet>(language(), config);
+    poet_ = std::make_unique<Poet>(language(), config, name_space_);
     if (an<ConfigList> rules = config->GetList(name_space_ + "/canonicalize")) {
       the<Projection> canonicalizer = std::make_unique<Projection>();
       if (canonicalizer->Load(rules)) {

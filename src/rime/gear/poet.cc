@@ -80,9 +80,20 @@ inline static Grammar* create_grammar(Config* config) {
 }
 
 Poet::Poet(const Language* language, Config* config, Compare compare)
+    : Poet(language, config, string(), compare) {}
+
+Poet::Poet(const Language* language,
+           Config* config,
+           const string& name_space,
+           Compare compare)
     : language_(language),
       grammar_(create_grammar(config)),
-      compare_(compare) {}
+      grammar_penalty_(Grammar::DefaultPenalty()),
+      compare_(compare) {
+  if (config && !name_space.empty()) {
+    config->GetDouble(name_space + "/grammar_penalty", &grammar_penalty_);
+  }
+}
 
 Poet::~Poet() = default;
 
@@ -214,9 +225,10 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
         // extend candidates with dict entries on a valid edge.
         const DictEntryList& entries = ev.second;
         for (const auto& entry : entries) {
-          double weight = candidate.weight +
-                          Grammar::Evaluate(context, entry->text, entry->weight,
-                                            is_rear, grammar_.get());
+          double weight =
+              candidate.weight +
+              Grammar::Evaluate(context, entry->text, entry->weight, is_rear,
+                                grammar_.get(), grammar_penalty_);
           Line new_line{&candidate, entry.get(), end_pos, weight, 0};
           Line& best = Strategy::BestLineToUpdate(target_state, new_line);
           if (best.empty() || compare_(best, new_line)) {
@@ -283,9 +295,10 @@ deque<an<Sentence>> Poet::MakeSentences(const WordGraph& graph,
         const string& context =
             source_line.empty() ? preceding_text : source_line.context();
         for (const auto& entry : entries) {
-          double weight = source_line.weight +
-                          Grammar::Evaluate(context, entry->text, entry->weight,
-                                            is_rear, grammar_.get());
+          double weight =
+              source_line.weight +
+              Grammar::Evaluate(context, entry->text, entry->weight, is_rear,
+                                grammar_.get(), grammar_penalty_);
           // A full beam keeps earlier ties. A line below this cutoff also
           // cannot improve any duplicate already in the beam.
           if (!target_state.empty() && target_state.size() == beam_width &&
