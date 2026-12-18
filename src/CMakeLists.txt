@@ -41,7 +41,7 @@ else()
 endif()
 
 set(rime_optional_deps "")
-if(ENABLE_EXTERNAL_PLUGINS)
+if(ENABLE_EXTERNAL_PLUGINS AND NOT WIN32)
   list(APPEND rime_optional_deps dl)
 endif()
 

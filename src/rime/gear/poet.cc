@@ -8,6 +8,7 @@
 //
 #include <algorithm>
 #include <functional>
+#include <list>
 
 #include <rime/candidate.h>
 #include <rime/config.h>
@@ -59,6 +60,28 @@ struct Line {
                : predecessor->last_word() + last_word();
   }
 
+  vector<string> history_tokens(size_t max_tokens = 2) const {
+    vector<string> tokens;
+    if (empty()) {
+      return tokens;
+    }
+    for (const Line* cursor = this; cursor && !cursor->empty();
+         cursor = cursor->predecessor) {
+      if (tokens.size() >= max_tokens) {
+        break;
+      }
+      tokens.push_back(cursor->last_word());
+    }
+    std::reverse(tokens.begin(), tokens.end());
+    return tokens;
+  }
+
+  GrammarContext grammar_context(const string& preceding_text) const {
+    if (empty())
+      return GrammarContext::FromRawText(preceding_text);
+    return GrammarContext{context(), history_tokens()};
+  }
+
   vector<size_t> word_lengths() const {
     vector<size_t> lengths;
     size_t last_end_pos = 0;
@@ -73,6 +96,15 @@ struct Line {
 const Line Line::kEmpty{nullptr, nullptr, 0, 0.0, 0};
 
 inline static Grammar* create_grammar(Config* config) {
+  if (!config || !config->IsMap("grammar")) {
+    return nullptr;
+  }
+  string language;
+  string model_path;
+  if (!config->GetString("grammar/language", &language) &&
+      !config->GetString("grammar/model_path", &model_path)) {
+    return nullptr;
+  }
   if (auto* grammar = Grammar::Require("grammar")) {
     return grammar->Create(config);
   }
@@ -82,7 +114,13 @@ inline static Grammar* create_grammar(Config* config) {
 Poet::Poet(const Language* language, Config* config, Compare compare)
     : language_(language),
       grammar_(create_grammar(config)),
-      compare_(compare) {}
+      compare_(compare) {
+  // Default keeps the legacy grammar-less fallback penalty: log(1e-6).
+  // Override grammar/no_grammar_penalty in schema config to tune segmentation.
+  if (config) {
+    config->GetDouble("grammar/no_grammar_penalty", &no_grammar_penalty_);
+  }
+}
 
 Poet::~Poet() = default;
 
@@ -97,35 +135,57 @@ bool Poet::LeftAssociateCompare(const Line& one, const Line& other) {
   if (one.weight == other.weight) {
     auto one_word_lens = one.word_lengths();
     auto other_word_lens = other.word_lengths();
-    // less words is more favorable
-    if (one_word_lens.size() > other_word_lens.size())
+    // When scores tie, avoid over-merging adjacent words into longer chunks.
+    // Prefer finer-grained segmentations over fewer merged words.
+    if (one_word_lens.size() < other_word_lens.size())
       return true;
     if (one_word_lens.size() == other_word_lens.size()) {
       return std::lexicographical_compare(
-          one_word_lens.begin(), one_word_lens.end(), other_word_lens.begin(),
-          other_word_lens.end());
+          other_word_lens.begin(), other_word_lens.end(), one_word_lens.begin(),
+          one_word_lens.end());
     }
   }
   return false;
 }
 
-// keep the best line candidate per last phrase
-using LineCandidates = hash_map<string, Line>;
+using LineList = std::list<Line>;
+// keep multiple line candidates per last phrase
+using LineCandidates = hash_map<string, LineList>;
 
-template <int N>
+static void insert_top_candidate(LineList& candidates,
+                                 const Line& new_line,
+                                 const Poet::Compare& compare,
+                                 size_t limit) {
+  if (limit == 0)
+    return;
+  auto pos = candidates.begin();
+  while (pos != candidates.end() && !compare(*pos, new_line)) {
+    ++pos;
+  }
+  candidates.insert(pos, new_line);
+  if (candidates.size() > limit) {
+    candidates.pop_back();
+  }
+}
+
 static vector<const Line*> find_top_candidates(const LineCandidates& candidates,
-                                               Poet::Compare compare) {
+                                               const Poet::Compare& compare,
+                                               size_t limit) {
   vector<const Line*> top;
-  top.reserve(N + 1);
-  for (const auto& candidate : candidates) {
-    auto pos = std::upper_bound(
-        top.begin(), top.end(), &candidate.second,
-        [&](const Line* a, const Line* b) { return compare(*b, *a); });  // desc
-    if (pos - top.begin() >= N)
-      continue;
-    top.insert(pos, &candidate.second);
-    if (top.size() > N)
-      top.pop_back();
+  if (limit == 0)
+    return top;
+  top.reserve(limit + 1);
+  for (const auto& group : candidates) {
+    for (const auto& candidate : group.second) {
+      auto pos = std::upper_bound(
+          top.begin(), top.end(), &candidate,
+          [&](const Line* a, const Line* b) { return compare(*b, *a); });  // desc
+      if (static_cast<size_t>(pos - top.begin()) >= limit)
+        continue;
+      top.insert(pos, &candidate);
+      if (top.size() > limit)
+        top.pop_back();
+    }
   }
   return top;
 }
@@ -138,61 +198,94 @@ struct BeamSearch {
   static constexpr int kMaxLineCandidates = 7;
 
   static void Initiate(State& initial_state) {
-    initial_state.emplace("", Line::kEmpty);
+    initial_state[""].push_back(Line::kEmpty);
   }
 
   static void ForEachCandidate(const State& state,
-                               Poet::Compare compare,
+                               const Poet::Compare& compare,
                                UpdateLineCandidate update) {
     auto top_candidates =
-        find_top_candidates<kMaxLineCandidates>(state, compare);
+        find_top_candidates(state, compare, kMaxLineCandidates);
     for (const auto* candidate : top_candidates) {
       update(*candidate);
     }
   }
 
-  static Line& BestLineToUpdate(State& state, const Line& new_line) {
-    return state[new_line.entry->text];
+  static void UpdateState(State& state,
+                          const Line& new_line,
+                          const Poet::Compare& compare) {
+    insert_top_candidate(state[new_line.entry->text], new_line, compare,
+                         kMaxLineCandidates);
   }
 
-  static const Line& BestLineInState(const State& final_state,
-                                     const Poet::Compare& compare) {
-    const Line* best = nullptr;
-    for (const auto& candidate : final_state) {
-      if (!best || compare(*best, candidate.second)) {
-        best = &candidate.second;
-      }
-    }
-    return best ? *best : Line::kEmpty;
+  static vector<const Line*> TopLinesInState(const State& final_state,
+                                             const Poet::Compare& compare,
+                                             size_t limit) {
+    return find_top_candidates(final_state, compare, limit);
   }
 };
 
 struct DynamicProgramming {
-  using State = Line;
+  using State = LineList;
 
-  static void Initiate(State& initial_state) { initial_state = Line::kEmpty; }
+  static constexpr int kMaxLineCandidates = 32;
+
+  static void Initiate(State& initial_state) {
+    initial_state.push_back(Line::kEmpty);
+  }
 
   static void ForEachCandidate(const State& state,
                                Poet::Compare /*compare*/,
                                UpdateLineCandidate update) {
-    update(state);
+    for (const auto& candidate : state) {
+      update(candidate);
+    }
   }
 
-  static Line& BestLineToUpdate(State& state, const Line& /*new_line*/) {
-    return state;
+  static void UpdateState(State& state,
+                          const Line& new_line,
+                          const Poet::Compare& compare) {
+    insert_top_candidate(state, new_line, compare, kMaxLineCandidates);
   }
 
-  static Line BestLineInState(const State& final_state,
-                              const Poet::Compare& /*compare*/) {
-    return final_state;
+  static vector<const Line*> TopLinesInState(const State& final_state,
+                                             const Poet::Compare& /*compare*/,
+                                             size_t limit) {
+    vector<const Line*> top_lines;
+    if (limit == 0)
+      return top_lines;
+    top_lines.reserve((std::min)(limit, final_state.size()));
+    for (const auto& line : final_state) {
+      if (top_lines.size() >= limit)
+        break;
+      top_lines.push_back(&line);
+    }
+    return top_lines;
   }
 };
 
+an<Sentence> Poet::MakeSentenceFromLine(const Line& line) const {
+  if (line.empty())
+    return nullptr;
+  auto sentence = New<Sentence>(language_);
+  for (const auto* c : line.components()) {
+    if (!c->entry)
+      continue;
+    sentence->Extend(*c->entry, c->end_pos, c->weight);
+  }
+  return sentence;
+}
+
 template <class Strategy>
-an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
-                                            size_t total_length,
-                                            const string& preceding_text) {
-  map<int, typename Strategy::State> states;
+vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
+    const WordGraph& graph,
+    size_t total_length,
+    const string& preceding_text,
+    size_t limit) {
+  vector<an<Sentence>> sentences;
+  if (limit == 0)
+    return sentences;
+  map<size_t, typename Strategy::State> states;
   Strategy::Initiate(states[0]);
   for (const auto& sv : graph) {
     size_t start_pos = sv.first;
@@ -202,8 +295,8 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
     const auto& source_state = states[start_pos];
     const auto update = [this, &states, &sv, start_pos, total_length,
                          &preceding_text](const Line& candidate) {
-      const string& context =
-          candidate.empty() ? preceding_text : candidate.context();
+      const auto context = grammar_ ? candidate.grammar_context(preceding_text)
+                                    : GrammarContext{};
       for (const auto& ev : sv.second) {
         size_t end_pos = ev.first;
         if (start_pos == 0 && end_pos == total_length)
@@ -214,47 +307,56 @@ an<Sentence> Poet::MakeSentenceWithStrategy(const WordGraph& graph,
         // extend candidates with dict entries on a valid edge.
         const DictEntryList& entries = ev.second;
         for (const auto& entry : entries) {
-          double weight = candidate.weight +
-                          Grammar::Evaluate(context, entry->text, entry->weight,
-                                            is_rear, grammar_.get());
+          double delta = grammar_
+                             ? Grammar::Evaluate(context, entry->text,
+                                                 entry->weight, is_rear,
+                                                 grammar_.get())
+                             : entry->weight + no_grammar_penalty_;
+          double weight = candidate.weight + delta;
           Line new_line{&candidate, entry.get(), end_pos, weight, 0};
-          Line& best = Strategy::BestLineToUpdate(target_state, new_line);
-          if (best.empty() || compare_(best, new_line)) {
-            DLOG(INFO) << "updated line ending at " << end_pos
-                       << " with text: ..." << new_line.last_word()
-                       << " weight: " << new_line.weight;
-            best = new_line;
-          }
+          DLOG(INFO) << "updated line ending at " << end_pos
+                     << " with text: ..." << new_line.last_word()
+                     << " weight: " << new_line.weight;
+          Strategy::UpdateState(target_state, new_line, compare_);
         }
       }
     };
     Strategy::ForEachCandidate(source_state, compare_, update);
   }
   auto found = states.find(total_length);
-  if (found == states.end() || found->second.empty())
-    return nullptr;
-  const Line& best = Strategy::BestLineInState(found->second, compare_);
-  auto sentence = New<Sentence>(language_);
-  for (const auto* c : best.components()) {
-    if (!c->entry)
-      continue;
-    sentence->Extend(*c->entry, c->end_pos, c->weight);
+  if (found == states.end() || found->second.empty()) {
+    return sentences;
   }
-  return sentence;
+  auto top_lines = Strategy::TopLinesInState(found->second, compare_, limit);
+  sentences.reserve(top_lines.size());
+  for (const auto* line : top_lines) {
+    if (auto sentence = MakeSentenceFromLine(*line)) {
+      sentences.push_back(sentence);
+    }
+  }
+  return sentences;
+}
+
+vector<an<Sentence>> Poet::MakeSentences(const WordGraph& graph,
+                                         size_t total_length,
+                                         const string& preceding_text,
+                                         size_t limit) {
+  return grammar_ ? MakeSentencesWithStrategy<BeamSearch>(graph, total_length,
+                                                          preceding_text, limit)
+                  : MakeSentencesWithStrategy<DynamicProgramming>(
+                        graph, total_length, preceding_text, limit);
 }
 
 an<Sentence> Poet::MakeSentence(const WordGraph& graph,
                                 size_t total_length,
                                 const string& preceding_text) {
-  return grammar_ ? MakeSentenceWithStrategy<BeamSearch>(graph, total_length,
-                                                         preceding_text)
-                  : MakeSentenceWithStrategy<DynamicProgramming>(
-                        graph, total_length, preceding_text);
+  auto sentences = MakeSentences(graph, total_length, preceding_text, 1);
+  return sentences.empty() ? nullptr : sentences.front();
 }
 
 // Make `max_sentences` sentences using beam search and dp on word graph.
 //
-// There is no strategy because it unconditionally use grammar.
+// This overload uses the upstream text-deduplicating beam and cutoff.
 deque<an<Sentence>> Poet::MakeSentences(const WordGraph& graph,
                                         size_t total_length,
                                         const string& preceding_text,
@@ -280,12 +382,15 @@ deque<an<Sentence>> Poet::MakeSentences(const WordGraph& graph,
       auto& target_state = states[end_pos];
 
       for (const auto& source_line : source_state) {
-        const string& context =
-            source_line.empty() ? preceding_text : source_line.context();
+        const auto context = grammar_ ? source_line.grammar_context(preceding_text)
+                                      : GrammarContext{};
         for (const auto& entry : entries) {
-          double weight = source_line.weight +
-                          Grammar::Evaluate(context, entry->text, entry->weight,
-                                            is_rear, grammar_.get());
+          double delta = grammar_
+                             ? Grammar::Evaluate(context, entry->text,
+                                                 entry->weight, is_rear,
+                                                 grammar_.get())
+                             : entry->weight + no_grammar_penalty_;
+          double weight = source_line.weight + delta;
           // A full beam keeps earlier ties. A line below this cutoff also
           // cannot improve any duplicate already in the beam.
           if (!target_state.empty() && target_state.size() == beam_width &&

@@ -127,10 +127,17 @@ TranslatorOptions::TranslatorOptions(const Ticket& ticket) {
     config->GetBool(ticket.name_space + "/strict_spelling", &strict_spelling_);
     config->GetDouble(ticket.name_space + "/initial_quality",
                       &initial_quality_);
-    config->GetInt(ticket.name_space + "/max_sentences", &max_sentences_);
-    max_sentences_ = std::min(std::max(1, max_sentences_), 100);
-    config->GetDouble(ticket.name_space + "/sentence_cutoff_threshold",
-                      &sentence_cutoff_threshold_);
+    // Prefer the fork's explicit count; otherwise accept the upstream key.
+    // A requested cutoff also opts into the upstream beam for the script
+    // translator, even when the count came from sentence_candidates_limit.
+    int limit = max_sentences_;
+    const bool upstream_limit =
+        !config->GetInt(ticket.name_space + "/sentence_candidates_limit", &limit) &&
+        config->GetInt(ticket.name_space + "/max_sentences", &limit);
+    set_sentence_candidates_limit(limit);
+    const bool has_cutoff = config->GetDouble(
+        ticket.name_space + "/sentence_cutoff_threshold", &sentence_cutoff_threshold_);
+    use_sentence_cutoff_ = upstream_limit || has_cutoff;
 
     preedit_formatter_.Load(
         config->GetList(ticket.name_space + "/preedit_format"));

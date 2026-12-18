@@ -114,6 +114,13 @@ set(LevelDb_STATIC ${BUILD_STATIC})
 set(Marisa_STATIC ${BUILD_STATIC})
 set(Opencc_STATIC ${BUILD_STATIC})
 set(YamlCpp_STATIC ${BUILD_STATIC})
+if(WIN32 AND NOT BUILD_STATIC)
+  # The bundled Windows dependencies are shipped as .lib static libraries.
+  # Without these defines, MSVC treats yaml-cpp/opencc symbols as dllimport
+  # and rime.dll fails to link with unresolved externals.
+  set(Opencc_STATIC ON)
+  set(YamlCpp_STATIC ON)
+endif()
 
 find_package(Boost 1.83.0 QUIET CONFIG)
 if(NOT Boost_FOUND)

@@ -141,7 +141,8 @@ class ScriptTranslation : public Translation {
   bool PrepareCandidate();
   template <class QueryResult>
   void EnrollEntries(map<int, DictEntryList>& entries_by_end_pos,
-                     const an<QueryResult>& query_result);
+                     const an<QueryResult>& query_result,
+                     size_t max_entries);
   WordGraph PrepareForMakingSentence(Dictionary* dict,
                                      UserDictionary* user_dict);
   an<Sentence> MakeSentence(Dictionary* dict, UserDictionary* user_dict);
@@ -173,7 +174,7 @@ class ScriptTranslation : public Translation {
 
   const size_t max_corrections_ = 4;
   size_t correction_count_ = 0;
-  int max_sentences_ = 1;
+  int max_sentences_ = 3;
   double sentence_cutoff_threshold_ = 0.1;
 
   bool enable_correction_;
@@ -197,6 +198,8 @@ ScriptTranslator::ScriptTranslator(const Ticket& ticket)
       enable_word_completion_ = enable_completion_;
     }
     config->GetInt(name_space_ + "/max_homophones", &max_homophones_);
+    config->GetInt(name_space_ + "/sentence_max_homophones",
+                   &sentence_max_homophones_);
     poet_ = std::make_unique<Poet>(language(), config);
     if (an<ConfigList> rules = config->GetList(name_space_ + "/canonicalize")) {
       the<Projection> canonicalizer = std::make_unique<Projection>();
@@ -503,9 +506,10 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
              << ", has_reliable_phrase: " << has_reliable_phrase
              << ", has_reliable_user_phrase: " << has_reliable_user_phrase
              << ", has_at_least_two_syllables: " << has_at_least_two_syllables;
-  // make sentences when there is no exact-matching phrase candidate
-  if (has_at_least_two_syllables && !has_reliable_phrase &&
-      !has_reliable_user_phrase) {
+  // Keep sentence candidates even when there is an exact user phrase, so the
+  // menu can show both the memorized phrase and alternative whole-sentence
+  // paths. An exact system phrase still suppresses sentence making.
+  if (has_at_least_two_syllables && !has_reliable_phrase) {
     if (max_sentences_ > 1)
       sentences_ = MakeSentences(dict, user_dict);
     else if (max_sentences_) {
@@ -684,7 +688,8 @@ iter_incremented:
 }
 
 bool ScriptTranslation::CheckEmpty() {
-  set_exhausted((!phrase_ || phrase_iter_ == phrase_->rend()) &&
+  set_exhausted(sentences_.empty() &&
+                (!phrase_ || phrase_iter_ == phrase_->rend()) &&
                 (!user_phrase_ || user_phrase_iter_ == user_phrase_->rend()));
   return exhausted();
 }
@@ -692,12 +697,12 @@ bool ScriptTranslation::CheckEmpty() {
 template <class QueryResult>
 void ScriptTranslation::EnrollEntries(
     map<int, DictEntryList>& entries_by_end_pos,
-    const an<QueryResult>& query_result) {
+    const an<QueryResult>& query_result,
+    size_t max_entries) {
   if (query_result) {
     for (auto& y : *query_result) {
       DictEntryList& homophones = entries_by_end_pos[y.first];
-      while (homophones.size() < (size_t)translator_->max_homophones() &&
-             !y.second.exhausted()) {
+      while (homophones.size() < max_entries && !y.second.exhausted()) {
         homophones.push_back(y.second.Peek());
         if (!y.second.Next())
           break;
@@ -710,6 +715,8 @@ WordGraph ScriptTranslation::PrepareForMakingSentence(
     Dictionary* dict,
     UserDictionary* user_dict) {
   const int kMaxSyllablesForUserPhraseQuery = 5;
+  const size_t sentence_max_homophones =
+      (std::max)(0, translator_->sentence_max_homophones());
   const auto& syllable_graph = syllabifier_->syllable_graph();
   WordGraph graph;
   for (const auto& x : syllable_graph.edges) {
@@ -717,11 +724,13 @@ WordGraph ScriptTranslation::PrepareForMakingSentence(
     if (user_dict) {
       EnrollEntries(same_start_pos,
                     user_dict->Lookup(syllable_graph, x.first,
-                                      kMaxSyllablesForUserPhraseQuery));
+                                      kMaxSyllablesForUserPhraseQuery),
+                    sentence_max_homophones);
     }
     // merge lookup results
     EnrollEntries(same_start_pos, dict->Lookup(syllable_graph, x.first,
-                                               &translator_->blacklist()));
+                                               &translator_->blacklist()),
+                  sentence_max_homophones);
   }
   return graph;
 }
@@ -731,10 +740,17 @@ deque<an<Sentence>> ScriptTranslation::MakeSentences(
     UserDictionary* user_dict) {
   const auto& syllable_graph = syllabifier_->syllable_graph();
   WordGraph graph = PrepareForMakingSentence(dict, user_dict);
-  auto sentences =
-      poet_->MakeSentences(graph, syllable_graph.interpreted_length,
-                           translator_->GetPrecedingText(start_),
-                           max_sentences_, sentence_cutoff_threshold_);
+  const auto preceding_text = translator_->GetPrecedingText(start_);
+  deque<an<Sentence>> sentences;
+  if (translator_->use_sentence_cutoff()) {
+    sentences = poet_->MakeSentences(graph, syllable_graph.interpreted_length,
+                                     preceding_text, max_sentences_,
+                                     sentence_cutoff_threshold_);
+  } else {
+    auto candidates = poet_->MakeSentences(
+        graph, syllable_graph.interpreted_length, preceding_text, max_sentences_);
+    sentences.assign(candidates.begin(), candidates.end());
+  }
   for (auto& sentence : sentences) {
     sentence->Offset(start_);
     sentence->set_syllabifier(syllabifier_);

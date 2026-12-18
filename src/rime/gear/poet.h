@@ -36,6 +36,10 @@ class Poet {
        Compare compare = CompareWeight);
   ~Poet();
 
+  vector<an<Sentence>> MakeSentences(const WordGraph& graph,
+                                     size_t total_length,
+                                     const string& preceding_text,
+                                     size_t limit);
   an<Sentence> MakeSentence(const WordGraph& graph,
                             size_t total_length,
                             const string& preceding_text);
@@ -57,19 +61,24 @@ class Poet {
     if (preceding_text.empty()) {
       return translation;
     }
-    return New<ContextualTranslation>(translation, input, preceding_text,
+    return New<ContextualTranslation>(translation,
+                                      input,
+                                      GrammarContext::FromRawText(preceding_text),
                                       grammar_.get());
   }
 
  private:
+  an<Sentence> MakeSentenceFromLine(const Line& line) const;
   template <class Strategy>
-  an<Sentence> MakeSentenceWithStrategy(const WordGraph& graph,
-                                        size_t total_length,
-                                        const string& preceding_text);
+  vector<an<Sentence>> MakeSentencesWithStrategy(const WordGraph& graph,
+                                                 size_t total_length,
+                                                 const string& preceding_text,
+                                                 size_t limit);
 
   const Language* language_;
   the<Grammar> grammar_;
   Compare compare_;
+  double no_grammar_penalty_ = -13.815510557964274;
 };
 
 }  // namespace rime

@@ -7,6 +7,8 @@
 #ifndef RIME_TRANSLATOR_COMMONS_H_
 #define RIME_TRANSLATOR_COMMONS_H_
 
+#include <algorithm>
+
 #include <boost/regex.hpp>
 
 #include <rime/algo/algebra.h>
@@ -161,6 +163,13 @@ class TranslatorOptions {
   void set_strict_spelling(bool is_strict) { strict_spelling_ = is_strict; }
   double initial_quality() const { return initial_quality_; }
   void set_initial_quality(double quality) { initial_quality_ = quality; }
+  size_t sentence_candidates_limit() const {
+    return static_cast<size_t>(max_sentences_);
+  }
+  void set_sentence_candidates_limit(int limit) {
+    max_sentences_ = (std::clamp)(limit, 1, 100);
+  }
+  bool use_sentence_cutoff() const { return use_sentence_cutoff_; }
   Projection& preedit_formatter() { return preedit_formatter_; }
   Projection& comment_formatter() { return comment_formatter_; }
   const hash_set<string>& blacklist() { return blacklist_; }
@@ -172,8 +181,9 @@ class TranslatorOptions {
   bool enable_completion_ = true;
   bool strict_spelling_ = false;
   double initial_quality_ = 0.;
-  int max_sentences_ = 1;
+  int max_sentences_ = 3;
   double sentence_cutoff_threshold_ = 0.1;
+  bool use_sentence_cutoff_ = false;
   Projection preedit_formatter_;
   Projection comment_formatter_;
   Patterns user_dict_disabling_patterns_;
